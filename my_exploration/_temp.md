@@ -59,3 +59,9 @@ for the existing MCP, we can keep it but should be adjust:
 - turn it off for now; and we can use it for some non-multimodal main LLM in the future.
 
 
+
+
+---
+
+
+now the the robot is speaking, can i interrupt it and and move on with the next question? is the bot aware of which words have been spoken and which words are not yet from the TTS result?

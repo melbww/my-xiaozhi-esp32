@@ -5,7 +5,7 @@ N16R8) that was backed up, reverse-engineered, and reflashed with a custom
 `desk-bot-01` board definition in this repository. It also covers the
 self-hosted `xiaozhi-esp32-server` stack, TTS tuning, and the USB camera work.
 
-**Last verified:** 2026-11-14
+**Last verified:** 2026-11-18
 
 ## Current state
 
@@ -13,6 +13,7 @@ self-hosted `xiaozhi-esp32-server` stack, TTS tuning, and the USB camera work.
 |---|---|
 | Hardware | Identified; full 16 MB flash backup taken |
 | Firmware | `desk-bot-01`, app `2.5.3`, ESP-IDF 6.1 |
+| Flash health | Boya BY25Q128 (budget part); second single-bit corruption event 2026-11-18, recovered by reflashing bootloader + app — see [robot/firmware.md](robot/firmware.md#troubleshooting-boot-loop-or-instant-panic) |
 | OTA / WebSocket | Self-hosted server, `192.168.1.6:8002` / `:8000` |
 | TTS | Local macOS `say` via `CustomTTS` (fast); Edge TTS available |
 | `digital-human` runtime | Stopped; **not part of the robot path** |

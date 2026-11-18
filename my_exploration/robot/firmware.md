@@ -1,6 +1,6 @@
 # Desk Bot 01 — Firmware Build, Flash, and Recovery
 
-**Last verified:** 2026-11-14
+**Last verified:** 2026-11-18
 **Hardware details:** [hardware.md](hardware.md)
 **Server:** [../server/README.md](../server/README.md)
 
@@ -181,39 +181,68 @@ uvx --from esptool esptool --chip esp32s3 \
 
 ## Troubleshooting: boot loop or instant panic
 
-Symptoms (seen 2026-11-13):
+Symptoms (seen 2026-11-13, recurring 2026-11-18):
 
 - ROM boot loop: `Checksum failure. Calculated 0x45 stored 0xe1` / `ets_main.c 329`,
   with `rst:0x10 (RTCWDT_RTC_RST)` or `rst:0x7 (TG0WDT_SYS_RST)`. The bootloader in
-  flash no longer matches its checksum.
+  flash no longer matches its checksum. The calculated value changes per boot
+  (`0x45`, `0xc1`, `0xc9`) because the flipped bit is in the loaded image.
 - After fixing the bootloader, the app may panic at startup: `LoadProhibited`,
   `EXCVADDR: 0x0000000d`, registers full of `0x5a5a5a5a`/`0xa5a5a5a5`, and a backtrace
   that resolves to code impossible for that path (e.g. `AudioService::...` inside `nvs_open`).
 
-Cause: single-bit corruption of flash contents (this incident: 128 bytes in the 2.6 MB
-app, 3 bytes in the 16 KB bootloader). It is **not** a source regression — the ELF and
-backtrace do not match what ran. Partition table, assets, NVS, and `id` were intact.
+Cause: single-bit corruption of flash contents (2026-11-13: 128 bytes in the 2.6 MB
+app, 3 bytes in the 16 KB bootloader; 2026-11-18: 143 bytes in the app, 1 in the
+bootloader, all single-bit flips). It is **not** a source regression — the ELF and
+backtrace do not match what ran. Partition table, assets, NVS, and `id` were intact
+both times.
 
-Diagnose by reading back and diffing against the build output, then reflash:
+Diagnose by reading back and diffing against the build output, then reflash. The
+readback length must cover the whole image (`build/xiaozhi.bin` is `0x289580`, not
+`0x282000`):
 
 ```sh
 ESPTOOL="/Users/wenwu/.espressif/python_env/idf6.1_py3.14_env/bin/python3 -m esptool \
   --chip esp32s3 -p /dev/cu.usbmodem5D300345091 -b 230400 \
   --before default-reset --after hard-reset"
 $ESPTOOL read-flash 0x0 0x40a0 /tmp/boot.bin
-$ESPTOOL read-flash 0x20000 0x282000 /tmp/app.bin
+$ESPTOOL read-flash 0x20000 "$(stat -f%z build/xiaozhi.bin)" /tmp/app.bin
 cmp /tmp/boot.bin build/bootloader/bootloader.bin
-cmp -n "$(stat -f%z build/xiaozhi.bin)" /tmp/app.bin build/xiaozhi.bin
+cmp /tmp/app.bin build/xiaozhi.bin
 ```
 
-Reflash with the commands above; `esptool` prints `Hash of data verified` per write, and a
-fresh readback must diff to zero. Then confirm the boot log reaches `Startup wake word hint`.
+On a match `cmp` is silent (exit 0). To classify a mismatch as corruption rather
+than a stale `build/`, confirm every difference is a single bit:
+
+```sh
+python3 - <<'PY'
+a=open('/tmp/app.bin','rb').read(); b=open('build/xiaozhi.bin','rb').read()
+x=[(i,a[i]^b[i]) for i in range(len(b)) if a[i]!=b[i]]
+print(len(x), 'diffs; multi-bit:', [i for i,v in x if bin(v).count('1')!=1])
+PY
+```
+
+If every difference is one bit, reflash only the corrupted regions (2026-11-18 wrote
+bootloader + app; assets, partition table, otadata, NVS, and `id` stayed put):
+
+```sh
+$ESPTOOL write-flash --flash-mode dio --flash-size 16MB --flash-freq 80m \
+  0x0 build/bootloader/bootloader.bin \
+  0x20000 build/xiaozhi.bin
+```
+
+`esptool` prints `Hash of data verified` per write, and a fresh readback must diff to
+zero. Then confirm the boot log reaches `Startup wake word hint`.
 
 Notes:
 
 - Stay at `-b 230400`. At `-b 921600` this CH343 link failed mid-read with
   `Corrupt data, expected 0x1000 bytes but received 0xfbb`; 230400 is repeatable.
-- If corruption returns after a verified reflash, suspect flash chip or board power.
+- The flash chip is a **Boya BY25Q128** (`esptool flash-id`: manufacturer `0x68`,
+  device `0x4018`, 16 MB, quad, 3.3 V) — a budget part. Two corruption events four
+  days apart (verified flash 2026-11-14, failure 2026-11-18) point at the flash die or
+  board power, not the firmware. If it returns after a verified reflash, re-check the
+  supply and consider replacing the board or adding a boot-time app checksum.
 - Camera HTTP 500 `Capture failed (is the camera plugged in?)` just means no UVC camera.
 
 ## Do not do
