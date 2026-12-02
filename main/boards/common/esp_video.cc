@@ -1,6 +1,9 @@
 #include "sdkconfig.h"
 
 #include <esp_heap_caps.h>
+#include <esp_system.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/ioctl.h>
@@ -13,6 +16,7 @@
 #include "esp_imgfx_color_convert.h"
 #include "esp_video_device.h"
 #include "esp_video_init.h"
+#include "esp_video_ioctl.h"
 #include "linux/videodev2.h"
 
 #include "board.h"
@@ -54,6 +58,13 @@
 #endif  // CONFIG_XIAOZHI_ENABLE_ROTATE_CAMERA_IMAGE
 
 #define TAG "EspVideo"
+
+// A UVC module is powered and streaming only while a photo is being taken, plus
+// a short linger so a follow-up question reuses the open stream.
+static constexpr uint32_t kStreamIdleTimeoutMs = CONFIG_XIAOZHI_CAMERA_UVC_STREAM_IDLE_SEC * 1000;
+// A freshly opened UVC stream needs about a second for auto-exposure to settle;
+// frames captured earlier than this come out noticeably brighter.
+static constexpr uint32_t kStreamStartSettleMs = 1000;
 
 #if CONFIG_XIAOZHI_CAMERA_MIRROR_CONFIGURED
 #if CONFIG_XIAOZHI_CAMERA_HMIRROR
@@ -108,6 +119,8 @@ static void log_available_video_devices() {
 #endif  // CONFIG_XIAOZHI_ENABLE_CAMERA_DEBUG_MODE
 
 EspVideo::EspVideo(const esp_video_init_config_t& config) {
+    is_uvc_ = config.usb_uvc != nullptr;
+
     if (esp_video_init(&config) != ESP_OK) {
         ESP_LOGE(TAG, "esp_video_init failed");
         return;
@@ -153,13 +166,36 @@ EspVideo::EspVideo(const esp_video_init_config_t& config) {
     }
 
     video_fd_ = open(video_device_name, O_RDWR);
+    video_device_name_ = video_device_name;
 
     if (video_fd_ < 0) {
         ESP_LOGE(TAG, "open %s failed, errno=%d(%s)", video_device_name, errno, strerror(errno));
 #if CONFIG_XIAOZHI_ENABLE_CAMERA_DEBUG_MODE
         log_available_video_devices();
 #endif  // CONFIG_XIAOZHI_ENABLE_CAMERA_DEBUG_MODE
+        if (is_uvc_) {
+            // open() runs the UVC init, which waits for the camera. Keep the
+            // monitor running so a camera plugged in later is picked up.
+            ESP_LOGW(TAG, "Camera not attached yet, will keep probing");
+            SuppressDisconnectLogs();
+            StartStreamMonitor();
+        }
         return;
+    }
+
+    is_mipi_csi_ = strcmp(video_device_name, ESP_VIDEO_MIPI_CSI_DEVICE_NAME) == 0;
+    SetupDevice();
+}
+
+bool EspVideo::SetupDevice() {
+    if (is_uvc_) {
+        // Bound DQBUF so a photo capture fails instead of blocking forever when
+        // the camera has been unplugged. Re-applied on every (re)open.
+        struct timeval dqbuf_timeout = {};
+        dqbuf_timeout.tv_sec = 1;
+        if (ioctl(video_fd_, VIDIOC_S_DQBUF_TIMEOUT, &dqbuf_timeout) != 0) {
+            ESP_LOGW(TAG, "Failed to set DQBUF timeout");
+        }
     }
 
     struct v4l2_capability cap = {};
@@ -167,7 +203,7 @@ EspVideo::EspVideo(const esp_video_init_config_t& config) {
         ESP_LOGE(TAG, "VIDIOC_QUERYCAP failed, errno=%d(%s)", errno, strerror(errno));
         close(video_fd_);
         video_fd_ = -1;
-        return;
+        return false;
     }
 
     ESP_LOGD(TAG,
@@ -181,7 +217,7 @@ EspVideo::EspVideo(const esp_video_init_config_t& config) {
         ESP_LOGE(TAG, "VIDIOC_G_FMT failed, errno=%d(%s)", errno, strerror(errno));
         close(video_fd_);
         video_fd_ = -1;
-        return;
+        return false;
     }
     ESP_LOGD(TAG, "VIDIOC_G_FMT: pixelformat=0x%08lx, width=%ld, height=%ld",
              format.fmt.pix.pixelformat, format.fmt.pix.width, format.fmt.pix.height);
@@ -273,7 +309,7 @@ EspVideo::EspVideo(const esp_video_init_config_t& config) {
         close(video_fd_);
         video_fd_ = -1;
         sensor_format_ = 0;
-        return;
+        return false;
     }
 
     ESP_LOGD(TAG, "selected pixel format: 0x%08lx", setformat.fmt.pix.pixelformat);
@@ -283,7 +319,7 @@ EspVideo::EspVideo(const esp_video_init_config_t& config) {
         close(video_fd_);
         video_fd_ = -1;
         sensor_format_ = 0;
-        return;
+        return false;
     }
 
 #if CONFIG_XIAOZHI_CAMERA_MIRROR_CONFIGURED
@@ -301,7 +337,7 @@ EspVideo::EspVideo(const esp_video_init_config_t& config) {
 
     // 申请缓冲并mmap
     struct v4l2_requestbuffers req = {};
-    req.count = strcmp(video_device_name, ESP_VIDEO_MIPI_CSI_DEVICE_NAME) == 0 ? 2 : 1;
+    req.count = is_mipi_csi_ ? 2 : 1;
     req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     req.memory = V4L2_MEMORY_MMAP;
     if (ioctl(video_fd_, VIDIOC_REQBUFS, &req) != 0) {
@@ -309,7 +345,7 @@ EspVideo::EspVideo(const esp_video_init_config_t& config) {
         close(video_fd_);
         video_fd_ = -1;
         sensor_format_ = 0;
-        return;
+        return false;
     }
     mmap_buffers_.resize(req.count);
     for (uint32_t i = 0; i < req.count; i++) {
@@ -322,7 +358,7 @@ EspVideo::EspVideo(const esp_video_init_config_t& config) {
             close(video_fd_);
             video_fd_ = -1;
             sensor_format_ = 0;
-            return;
+            return false;
         }
         void* start =
             mmap(NULL, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED, video_fd_, buf.m.offset);
@@ -331,7 +367,7 @@ EspVideo::EspVideo(const esp_video_init_config_t& config) {
             close(video_fd_);
             video_fd_ = -1;
             sensor_format_ = 0;
-            return;
+            return false;
         }
         mmap_buffers_[i].start = start;
         mmap_buffers_[i].length = buf.length;
@@ -341,8 +377,17 @@ EspVideo::EspVideo(const esp_video_init_config_t& config) {
             close(video_fd_);
             video_fd_ = -1;
             sensor_format_ = 0;
-            return;
+            return false;
         }
+    }
+
+    if (is_uvc_) {
+        // Buffers are already queued, so the first Capture() can start the
+        // stream immediately. Keeping a UVC module idle saves its sensor and
+        // USB traffic power; built-in CSI/DVP sensors keep streaming.
+        ESP_LOGI(TAG, "Camera init success (UVC stream stays off until capture)");
+        StartStreamMonitor();
+        return true;
     }
 
     int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -351,7 +396,7 @@ EspVideo::EspVideo(const esp_video_init_config_t& config) {
         close(video_fd_);
         video_fd_ = -1;
         sensor_format_ = 0;
-        return;
+        return false;
     }
 
 #ifdef CONFIG_ESP_VIDEO_ENABLE_ISP_VIDEO_DEVICE
@@ -379,16 +424,249 @@ EspVideo::EspVideo(const esp_video_init_config_t& config) {
             ESP_LOGI(TAG, "Camera init success, captured %d frames in %lums", capture_count,
                      (unsigned long)((xTaskGetTickCount() - start) * portTICK_PERIOD_MS));
             self->streaming_on_ = true;
+            self->StartStreamMonitor();
             vTaskDelete(NULL);
         },
         "CameraInitTask", 4096, this, 5, nullptr);
 #else
     ESP_LOGI(TAG, "Camera init success");
     streaming_on_ = true;
+    StartStreamMonitor();
 #endif  // CONFIG_ESP_VIDEO_ENABLE_ISP_VIDEO_DEVICE
+    return true;
+}
+
+void EspVideo::StartStreamMonitor() {
+    if (!is_uvc_ || monitor_thread_.joinable()) {
+        return;
+    }
+    monitor_stop_ = false;
+    monitor_thread_ = std::thread(&EspVideo::MonitorStream, this);
+}
+
+bool EspVideo::ReopenDevice() {
+    std::lock_guard<std::mutex> lock(device_mutex_);
+    if (video_fd_ >= 0) {
+        return true;
+    }
+    if (video_device_name_ == nullptr) {
+        return false;
+    }
+
+    // open() re-runs the device init (and waits CONFIG_USB_UVC_INIT_TIMEOUT_MS
+    // for the UVC camera), so this is what picks up a camera plugged in after
+    // boot.
+    int fd = open(video_device_name_, O_RDWR);
+    if (fd < 0) {
+        return false;
+    }
+    video_fd_ = fd;
+    return SetupDevice();
+}
+
+bool EspVideo::StartStreamLocked() {
+    if (video_fd_ < 0) {
+        return false;
+    }
+    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    if (ioctl(video_fd_, VIDIOC_STREAMON, &type) != 0) {
+        ESP_LOGW(TAG, "STREAMON failed: %d(%s)", errno, strerror(errno));
+        return false;
+    }
+    streaming_on_ = true;
+    RefreshCameraIndicator();
+    return true;
+}
+
+void EspVideo::StopStreamLocked() {
+    if (video_fd_ < 0) {
+        return;
+    }
+    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    if (ioctl(video_fd_, VIDIOC_STREAMOFF, &type) != 0 && errno != EBUSY && errno != ENODEV) {
+        ESP_LOGW(TAG, "STREAMOFF failed: %d(%s)", errno, strerror(errno));
+    }
+    // EBUSY means the driver already considers the stream stopped; ENODEV means
+    // the device vanished and nothing is running. Either way, stop tracking it.
+    streaming_on_ = false;
+    RefreshCameraIndicator();
+}
+
+void EspVideo::RefreshCameraIndicator() {
+    // The status bar normally refreshes on the main loop's 1 s clock tick, but
+    // that tick can be starved for many seconds during a conversation, which
+    // would hide the brief "capturing" state. Push the update right away.
+    auto display = Board::GetInstance().GetDisplay();
+    if (display != nullptr) {
+        display->UpdateStatusBar(true);
+    }
+}
+
+bool EspVideo::RecoverCamera() {
+    std::lock_guard<std::mutex> lock(device_mutex_);
+    if (video_fd_ < 0) {
+        return false;
+    }
+
+    // The disconnect callback closed the old UVC stream, so STREAMOFF only
+    // resets the esp_video stream state (queued/done lists and buffers) that
+    // was left behind when the device went away.
+    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    if (ioctl(video_fd_, VIDIOC_STREAMOFF, &type) != 0) {
+        // EBUSY = esp_video reports ESP_ERR_INVALID_STATE: already stopped.
+        if (errno != EBUSY) {
+            ESP_LOGW(TAG, "STREAMOFF failed: %d(%s)", errno, strerror(errno));
+            return false;
+        }
+    }
+    streaming_on_ = false;
+
+    if (!stream_wanted_.load()) {
+        // Idle: the state is reset, and the next capture opens a fresh stream.
+        ESP_LOGI(TAG, "Camera re-enumerated while idle, stream stays off");
+        return true;
+    }
+
+    ESP_LOGW(TAG, "Restarting UVC stream on reconnected camera");
+    if (ioctl(video_fd_, VIDIOC_STREAMON, &type) != 0) {
+        ESP_LOGW(TAG, "STREAMON failed: %d(%s)", errno, strerror(errno));
+        return false;
+    }
+
+    // Confirm that frames are really flowing before declaring success.
+    struct v4l2_buffer buf = {};
+    buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    buf.memory = V4L2_MEMORY_MMAP;
+    if (ioctl(video_fd_, VIDIOC_DQBUF, &buf) != 0) {
+        ESP_LOGW(TAG, "No frame after restart: %d(%s)", errno, strerror(errno));
+        ioctl(video_fd_, VIDIOC_STREAMOFF, &type);
+        return false;
+    }
+    if (ioctl(video_fd_, VIDIOC_QBUF, &buf) != 0) {
+        ESP_LOGW(TAG, "VIDIOC_QBUF after restart failed: %d(%s)", errno, strerror(errno));
+    }
+    streaming_on_ = true;
+    return true;
+}
+
+void EspVideo::SuppressDisconnectLogs() {
+    if (log_levels_saved_) {
+        return;
+    }
+    usb_log_level_ = esp_log_level_get("usb_uvc_device");
+    video_log_level_ = esp_log_level_get("esp_video");
+    esp_log_level_set("usb_uvc_device", ESP_LOG_NONE);
+    esp_log_level_set("esp_video", ESP_LOG_NONE);
+    log_levels_saved_ = true;
+}
+
+void EspVideo::RestoreDisconnectLogs() {
+    if (!log_levels_saved_) {
+        return;
+    }
+    esp_log_level_set("usb_uvc_device", usb_log_level_);
+    esp_log_level_set("esp_video", video_log_level_);
+    log_levels_saved_ = false;
+}
+
+void EspVideo::MonitorStream() {
+    // A camera can be absent when esp_video initializes, in which case the
+    // device could not be opened. Retry every few seconds: open() re-runs the
+    // UVC init, so the camera can be plugged in at any time.
+    int reopen_countdown = 0;
+
+    while (!monitor_stop_.load()) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        if (monitor_stop_.load()) {
+            break;
+        }
+        if (video_fd_ < 0) {
+            if (is_uvc_ && --reopen_countdown <= 0) {
+                reopen_countdown = 2;
+                if (ReopenDevice()) {
+                    RestoreDisconnectLogs();
+                    camera_unplugged_ = false;
+                    camera_connected_ = true;
+                    recovery_attempts_ = 0;
+                    ESP_LOGI(TAG, "Camera attached");
+                    RefreshCameraIndicator();
+                }
+            }
+            continue;
+        }
+
+        // Cheap, non-destructive presence probe: the UVC driver checks dev_addr
+        // against the USB host's device list, so it also notices a camera that
+        // was unplugged while no stream was open.
+        struct v4l2_streamparm parm = {};
+        parm.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        if (ioctl(video_fd_, VIDIOC_G_PARM, &parm) != 0) {
+            if (camera_connected_.exchange(false)) {
+                ESP_LOGW(TAG, "Camera disconnected");
+                SuppressDisconnectLogs();
+            }
+            camera_unplugged_ = true;
+            // No photo can succeed now, so do not reopen the stream on
+            // reconnect unless the user asks for a new capture.
+            stream_wanted_ = false;
+            stream_idle_deadline_ = 0;
+            streaming_on_ = false;
+            RefreshCameraIndicator();
+            continue;
+        }
+
+        if (camera_unplugged_.load()) {
+            RestoreDisconnectLogs();
+            if (RecoverCamera()) {
+                recovery_attempts_ = 0;
+                camera_unplugged_ = false;
+                camera_connected_ = true;
+                ESP_LOGI(TAG, "Camera recovered%s",
+                         streaming_on_.load() ? ", stream restarted" : ", stream idle");
+                RefreshCameraIndicator();
+            } else {
+                recovery_attempts_++;
+                if (recovery_attempts_ >= 3) {
+                    ESP_LOGE(TAG, "Camera recovery failed %d times, rebooting", recovery_attempts_);
+                    vTaskDelay(pdMS_TO_TICKS(500));
+                    esp_restart();
+                }
+                ESP_LOGW(TAG, "Camera recovery failed, will retry");
+                SuppressDisconnectLogs();
+                vTaskDelay(pdMS_TO_TICKS(5000));
+            }
+            continue;
+        }
+
+        if (!camera_connected_.exchange(true)) {
+            ESP_LOGI(TAG, "Camera connected");
+        }
+
+        // Stop the UVC stream once no capture has needed it for a while. The
+        // deadline is re-checked under the mutex so a capture that just started
+        // (and refreshed it) is never interrupted.
+        if (is_uvc_ && streaming_on_.load()) {
+            TickType_t now = xTaskGetTickCount();
+            TickType_t deadline = stream_idle_deadline_.load();
+            if (deadline != 0 && static_cast<int32_t>(now - deadline) >= 0) {
+                std::unique_lock<std::mutex> lock(device_mutex_, std::try_to_lock);
+                if (lock.owns_lock() && streaming_on_.load() &&
+                    stream_idle_deadline_.load() == deadline) {
+                    ESP_LOGI(TAG, "Camera idle, stopping UVC stream to save power");
+                    stream_wanted_ = false;
+                    stream_idle_deadline_ = 0;
+                    StopStreamLocked();
+                }
+            }
+        }
+    }
 }
 
 EspVideo::~EspVideo() {
+    monitor_stop_ = true;
+    if (monitor_thread_.joinable()) {
+        monitor_thread_.join();
+    }
     if (streaming_on_ && video_fd_ >= 0) {
         int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         ioctl(video_fd_, VIDIOC_STREAMOFF, &type);
@@ -411,16 +689,72 @@ void EspVideo::SetExplainUrl(const std::string& url, const std::string& token) {
     explain_token_ = token;
 }
 
+bool EspVideo::IsConnected() const {
+    if (video_fd_ < 0) {
+        return false;
+    }
+    if (!is_uvc_) {
+        // Built-in sensors only run while streaming.
+        return streaming_on_.load();
+    }
+    // The UVC probe stays valid while the stream is closed, so the status bar
+    // can show "camera present" even when the stream is idle.
+    return camera_connected_.load() && !camera_unplugged_.load();
+}
+
+bool EspVideo::IsStreaming() const {
+    // True only while frames are actually flowing: for UVC that is during a
+    // capture and its idle linger, so the status-bar icon reads as "camera
+    // active" instead of "camera powered". A UVC camera can be unplugged without
+    // STREAMON being cleared, so also require the device to still be connected.
+    if (!streaming_on_.load()) {
+        return false;
+    }
+    if (!is_uvc_) {
+        return true;
+    }
+    return camera_connected_.load() && !camera_unplugged_.load();
+}
+
 bool EspVideo::Capture() {
     if (encoder_thread_.joinable()) {
         encoder_thread_.join();
     }
 
-    if (!streaming_on_ || video_fd_ < 0) {
-        ESP_LOGE(TAG, "Capture failed: camera did not initialize (streaming_on_=%d, video_fd_=%d)",
-                 streaming_on_, video_fd_);
+    // The stream monitor may hold the lock briefly to stop an idle stream or to
+    // reopen a reconnected camera; retry instead of failing the photo for that.
+    std::unique_lock<std::mutex> frame_lock(device_mutex_, std::defer_lock);
+    for (int attempt = 0; attempt < 20 && !frame_lock.try_lock(); attempt++) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    if (!frame_lock.owns_lock()) {
+        ESP_LOGW(TAG, "Capture skipped: camera is restarting");
         return false;
     }
+    if (video_fd_ < 0 || camera_unplugged_) {
+        ESP_LOGE(TAG, "Capture failed: camera unavailable (video_fd_=%d, unplugged=%d)", video_fd_,
+                 static_cast<int>(camera_unplugged_.load()));
+        return false;
+    }
+
+    if (!streaming_on_.load()) {
+        if (!is_uvc_) {
+            ESP_LOGE(TAG, "Capture failed: camera is not streaming");
+            return false;
+        }
+        // UVC power saving: the stream is opened only for a capture.
+        if (!StartStreamLocked()) {
+            ESP_LOGE(TAG, "Capture failed: cannot start camera stream");
+            return false;
+        }
+        // The first frames of a freshly opened stream are often badly exposed.
+        vTaskDelay(pdMS_TO_TICKS(kStreamStartSettleMs));
+    }
+
+    // Keep the stream open while the photo is taken and uploaded, then let the
+    // monitor close it once the linger expires.
+    stream_wanted_ = true;
+    stream_idle_deadline_ = xTaskGetTickCount() + pdMS_TO_TICKS(kStreamIdleTimeoutMs);
 
     for (int i = 0; i < 3; i++) {
         struct v4l2_buffer buf = {};
@@ -772,10 +1106,13 @@ bool EspVideo::Capture() {
             ESP_LOGE(TAG, "VIDIOC_QBUF failed");
         }
     }
+    // Restart the linger from the end of the capture, not its start.
+    stream_idle_deadline_ = xTaskGetTickCount() + pdMS_TO_TICKS(kStreamIdleTimeoutMs);
+    frame_lock.unlock();
 
     // 显示预览图片
     auto display = Board::GetInstance().GetDisplay();
-    if (display != nullptr) {
+    if (display != nullptr && display->SupportsPreviewImage()) {
         if (!frame_.data) {
             ESP_LOGE(TAG, "frame.data is null");
             return false;
@@ -925,6 +1262,58 @@ bool EspVideo::SetVFlip(bool enabled) {
         return false;
     }
     return true;
+}
+
+namespace {
+
+struct JpegSinkContext {
+    const Camera::JpegSink* sink;
+    size_t total = 0;
+    bool ok = true;
+};
+
+size_t WriteJpegChunk(void* arg, size_t index, const void* data, size_t len) {
+    auto* ctx = static_cast<JpegSinkContext*>(arg);
+    if (index == 0 && data != nullptr && len > 0 && ctx->ok) {
+        ctx->ok = (*ctx->sink)(data, len);
+        if (ctx->ok) {
+            ctx->total += len;
+        }
+    }
+    return len;
+}
+
+}  // namespace
+
+/**
+ * @brief Stream the last captured frame as JPEG without uploading it.
+ *
+ * The frame buffer belongs to the camera and is reused by the next Capture(), so
+ * this must run before another capture starts. This is the local counterpart of
+ * Explain(): it lets the photo be served to a browser instead of being sent to a
+ * vision model, and it streams the encoder's own buffer, so no full-size copy is
+ * allocated (an HD frame is ~50 KB).
+ */
+std::expected<size_t, std::string> EspVideo::WriteJpeg(const JpegSink& sink, int quality) {
+    if (frame_.data == nullptr || frame_.len == 0) {
+        return std::unexpected("No captured frame; call Capture() first");
+    }
+
+    uint16_t w = frame_.width ? frame_.width : 320;
+    uint16_t h = frame_.height ? frame_.height : 240;
+    v4l2_pix_fmt_t enc_fmt = frame_.format;
+
+    JpegSinkContext ctx = {.sink = &sink};
+    bool ok = image_to_jpeg_cb(frame_.data, frame_.len, w, h, enc_fmt,
+                               static_cast<uint8_t>(quality), WriteJpegChunk, &ctx);
+
+    if (!ok || !ctx.ok || ctx.total == 0) {
+        ESP_LOGE(TAG, "Failed to encode image to JPEG");
+        return std::unexpected("Failed to encode image to JPEG");
+    }
+    ESP_LOGI(TAG, "Snapshot frame size=%d bytes, JPEG size=%d bytes", (int)frame_.len,
+             (int)ctx.total);
+    return ctx.total;
 }
 
 /**

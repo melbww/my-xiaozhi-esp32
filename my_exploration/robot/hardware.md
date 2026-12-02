@@ -1,6 +1,6 @@
 # Desk Bot 01 — Hardware
 
-**Last verified:** 2026-11-08
+**Last verified:** 2026-11-18
 **Full history:** [../.archive/history/2026-11-bringup-log.md](../.archive/history/2026-11-bringup-log.md)
 
 The board is a vendor robot car, not an upstream devkit. The custom board
@@ -20,9 +20,9 @@ USB-UART: CH343 1a86:55d3 "USB Single Serial"
 | Item | Value |
 |---|---|
 | Module | ESP32-S3-WROOM-1 N16R8 |
-| Flash | 16 MB, quad, 3.3 V |
+| Flash | 16 MB, quad, 3.3 V; die is a Boya BY25Q128 (`esptool flash-id`: `0x68 0x4018`), a budget part — see the corruption history in [firmware.md](firmware.md#troubleshooting-boot-loop-or-instant-panic) |
 | PSRAM | 8 MB embedded (octal, AP_3v3) |
-| Hostname | `Xiaozhi-CE50` (derived from the MAC, not stored in NVS) |
+| Hostname | `Xiaozhi-CE50` (derived from the MAC, not stored in NVS); use `http://Xiaozhi-CE50/` for the LAN camera page. The numeric DHCP lease is not stable (was `192.168.1.13`, now `192.168.1.5`). |
 | Vendor device ID | `RUK5IES0L128X` in the `id` partition |
 | Board UUID | `0e574ec5-5b44-479d-9293-40a52ccd5b43` (vendor NVS) |
 

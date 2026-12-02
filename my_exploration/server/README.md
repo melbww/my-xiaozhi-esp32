@@ -1,5 +1,11 @@
 # Self-Hosted Server for the Robot
 
+> **Legacy / historical:** this page describes the old full-module deployment
+> (`manager-api :8002`, MySQL + Redis). The current standalone deployment has no
+> manager-api and serves OTA directly on `:8003`. See
+> `/Users/wenwu/work/apps/deskbot/server/my_explorations/docs/standalone-deployment.md`.
+> The robot firmware now uses `CONFIG_OTA_URL="http://192.168.1.6:8003/xiaozhi/ota/"`.
+
 **Last verified:** 2026-11-09
 **Server repo:** `/Users/wenwu/work/xiaozhi-esp32-server`
 
@@ -88,6 +94,19 @@ The optional `digital-human` Live Logs page (`http://192.168.1.6:8006/logs.html`
 is **not part of the robot path** and is currently stopped. If you start it for
 browser testing, it also starts a Mac wake-word listener unless
 `wakeword_runtime/config.json` has `"enabled": false` (it is currently false).
+
+For the robot stack itself, use the separate log viewer:
+
+```sh
+my_explorations/log-viewer/log-viewer.sh start
+# http://127.0.0.1:8007/logs.html
+```
+
+It tails the server/web containers and renders each `take_photo` image as a
+thumbnail next to its `PHOTO /photos/...` line; the originals are saved under
+`my_explorations/server/deploy/logs/photos/`. See
+`my_explorations/log-viewer/README.md` in the server repo. The LLM request log
+redacts the image base64, so the log stays readable.
 
 ## Common issues
 

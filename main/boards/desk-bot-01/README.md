@@ -25,6 +25,12 @@ BOM; the vendor's original `compact_wifi_board.cc` was not available.
 | Status LEDs | 7x WS2812 strip on GPIO38 |
 | Power | 1S battery + protection + 3-pin switch + 5 V boost |
 
+Status LED colors: off when idle, green while listening, blue while
+speaking/notifying. Other states keep the upstream `CircularStrip` effects
+(blue while booting, Wi-Fi configuring, or connecting; green blink while
+activating or upgrading). `self.rgb_led.set_color` / `self.lamp.*` override these
+until `self.rgb_led.restore_default_idle`.
+
 ## Pin map
 
 | Signal | GPIO |
@@ -65,23 +71,33 @@ move after reflashing, check that the `ENA`/`ENB` jumpers are still in place
 
 ## Self-hosted server
 
-This variant points the firmware at the local `xiaozhi-esp32-server` stack:
+This variant points the firmware at the local **standalone** `xiaozhi-server`
+stack:
 
 ```text
-CONFIG_OTA_URL="http://192.168.1.6:8002/xiaozhi/ota/"
+CONFIG_OTA_URL="http://192.168.1.6:8003/xiaozhi/ota/"
 ```
 
-The OTA endpoint is served by manager-api on port `8002` (full-module
-deployment). The robot gets `ws://192.168.1.6:8000/xiaozhi/v1/` from the
-`server.websocket` parameter in the 智控台. If the server host or LAN IP
-changes, update both the `CONFIG_OTA_URL` value in `config.json` and the
-console parameters, then rebuild and reflash.
+The OTA endpoint is served by `xiaozhi-server` itself on port `8003`
+(standalone deployment; there is no manager-api). The robot gets
+`ws://192.168.1.6:8000/xiaozhi/v1/` from `server.websocket` in
+`main/xiaozhi-server/data/.config.yaml`. If the server host or LAN IP changes,
+update `CONFIG_OTA_URL` here and `server.websocket` / `vision_explain` in
+`data/.config.yaml`, then rebuild and reflash.
 
-Start the stack from `/Users/wenwu/work/xiaozhi-esp32-server`:
+Start the stack from `/Users/wenwu/work/apps/deskbot/server`:
 
 ```sh
-my_explorations/digital-human/iac/docker-stack.sh up
-my_explorations/digital-human/iac/docker-stack.sh status
+my_explorations/standalone/standalone.sh up
+my_explorations/standalone/standalone.sh status
+```
+
+Firmware built before this change has `:8002` compiled in. Until it is
+reflashed with the `:8003` URL, it can use the OTA compatibility proxy
+(`ota-proxy.sh`) for that boot:
+
+```sh
+WITH_OTA_PROXY=1 my_explorations/standalone/standalone.sh up
 ```
 
 ## Build
@@ -141,6 +157,50 @@ The upstream XiaoZhi firmware does not implement the vendor's
 the `id` partition but does not read it. Use the vendor firmware/backup if you
 need the original activation flow.
 
+## MCP tool console over HTTP
+
+`McpHttpConsole` (`main/boards/common/mcp_http_console.{h,cc}`) serves a
+browser console on port 81 and is started from `StartNetwork()` even when no
+camera is attached:
+
+```text
+http://Xiaozhi-CE50:81/          controls generated from tools/list
+http://Xiaozhi-CE50:81/mcp       JSON-RPC POST endpoint
+http://Xiaozhi-CE50:81/snapshot  receiver for self.screen.snapshot
+http://Xiaozhi-CE50:81/snapshot.jpg
+```
+
+It reuses the real `McpServer`, so every tool (including the 7 user-only ones)
+can be exercised without the LLM or the xiaozhi server. Long tools return
+`202` and the page polls `/mcp/result?id=N`; that keeps the HTTP task free
+while `self.screen.snapshot` posts its JPEG back to the same server. There is
+no authentication: LAN use only.
+
+## Camera snapshot over HTTP
+
+Besides the `self.camera.take_photo` MCP tool (which returns the photo to the
+server for the main conversation, or to the opt-in legacy VLM tool), the board
+serves the camera directly on the LAN:
+
+```text
+http://Xiaozhi-CE50/           one-button viewer page
+http://Xiaozhi-CE50/photo.jpg  take one photo, get a JPEG (?q=1..95)
+```
+
+`Xiaozhi-CE50` is the DHCP hostname derived from the Wi-Fi MAC, so it survives
+IP changes. The numeric lease is not stable (it moved from `192.168.1.13` to
+`192.168.1.5` on 2026-11-14). For a fixed address, reserve the MAC
+`1c:29:04:3e:ce:50` on the router; otherwise look it up by MAC with
+`arp -an | grep -i 1c:29:04:3e:ce:50` or in the router's client list.
+
+`CameraHttpServer` (`main/boards/common/camera_http_server.{h,cc}`) is started
+from `StartNetwork()` and answers a GET by calling `Capture()` and then
+`Camera::WriteJpeg()`. Nothing is uploaded anywhere, so it also works with
+the xiaozhi server stopped. Each request costs the ~1.2 s UVC stream start plus
+the 1 s auto-exposure settle; the stream closes again right after the capture
+(`CONFIG_XIAOZHI_CAMERA_UVC_STREAM_IDLE_SEC=0`). No polling: the page captures
+only when the button is pressed.
+
 ## Known limitations
 
 - The S3 2.1.0 motor tool names are implemented: `self.motor.move_forward`,
@@ -151,8 +211,9 @@ need the original activation flow.
   system is not present in the S3 2.1.0 dump and is not replicated here.
 - Fall detection for `move_forward` / `quick_forward` is not implemented because
   this unit has no edge/distance sensor.
-- The vendor's `self.rgb_led.*` tools are not replicated; the on-board WS2812 is
-  used as the status LED.
+- The vendor's advanced `self.rgb_led.*` effects are not replicated. The
+  on-board 7-LED WS2812 strip is the status LED and is also controllable through
+  `self.lamp.*` and `self.rgb_led.set_color/turn_off/restore_default_idle`.
 - The vendor firmware was built with ESP-IDF `v5.5.2-dirty`; this repo targets
   ESP-IDF 6.x. Expect minor API/behavior differences.
 - The OLED orientation (`DISPLAY_MIRROR_X/Y`) may need adjusting for the
@@ -163,4 +224,5 @@ need the original activation flow.
 - Motors do not turn below roughly 60 % duty with the L298N on this rail, so
   non-zero speed commands are mapped into 60-100 % duty.
 - No LiDAR/VL53L0X or built-in camera. External USB UVC camera support is
-  compiled but disabled; see `my_exploration/camera/README.md`.
+  compiled in (`CONFIG_ESP_VIDEO_ENABLE_USB_UVC_VIDEO_DEVICE=y`); see
+  `my_exploration/camera/README.md`.

@@ -1,6 +1,6 @@
 # Desk Bot 01 — Firmware Build, Flash, and Recovery
 
-**Last verified:** 2026-11-08
+**Last verified:** 2026-12-03 (OTA URL moved to `:8003`, reflashed and boot-verified)
 **Hardware details:** [hardware.md](hardware.md)
 **Server:** [../server/README.md](../server/README.md)
 
@@ -29,10 +29,18 @@ at `0x0`** (see “Do not do”).
 CONFIG_BOARD_TYPE_DESK_BOT_01=y
 CONFIG_OLED_SSD1306_128X64=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="main/boards/desk-bot-01/partitions.csv"
-CONFIG_OTA_URL="http://192.168.1.6:8002/xiaozhi/ota/"
+CONFIG_OTA_URL="http://192.168.1.6:8003/xiaozhi/ota/"
 CONFIG_ESP_VIDEO_ENABLE_USB_UVC_VIDEO_DEVICE=y
 CONFIG_ESP_VIDEO_ENABLE_DVP_VIDEO_DEVICE=n
+CONFIG_XIAOZHI_CAMERA_UVC_STREAM_IDLE_SEC=0
+CONFIG_USB_UVC_INIT_TIMEOUT_MS=500
 ```
+
+`CONFIG_XIAOZHI_CAMERA_UVC_STREAM_IDLE_SEC=0` closes the UVC stream as soon as a
+photo is captured; `CONFIG_USB_UVC_INIT_TIMEOUT_MS=500` (the range minimum) caps
+the boot-time wait for a camera that is not attached yet. See
+[../camera/README.md](../camera/README.md) for the on-demand streaming and
+hot-plug behavior.
 
 The OTA URL points at the self-hosted manager-api. Change it if the server host
 or LAN IP changes, then rebuild and reflash.
@@ -76,69 +84,44 @@ Expected current boot path:
 
 - `SKU=desk-bot-01`, SSD1306/LVGL initialized
 - `NoAudioCodec: Simplex channels created`
-- 30 MCP tools registered (23 visible to the model, 7 user-only)
-- Wi-Fi from NVS; OTA from `192.168.1.6:8002`
+- 31 MCP tools registered (24 visible to the model, 7 user-only; 30/23 without
+  the UVC component) — verified on hardware 2026-11-14
+- Wi-Fi from NVS; OTA from `192.168.1.6:8003` (standalone server; no manager-api)
 - wake word `Hi,ESP`; WebSocket to `192.168.1.6:8000`
 - TTS playback through the local `say` service
 
 ## MCP tools
 
-Vendor S3 2.1.0 tool names:
+The complete 31-tool inventory — namespaces, parameters, defaults, return
+values, and why some upstream tools are absent — is in
+[**mcp-tools.md**](mcp-tools.md). Summary:
+
+| Group | Tools | Visibility |
+|---|---|---|
+| Status / audio / screen / camera | `self.get_device_status`, `self.audio_speaker.set_volume`, `self.screen.set_theme`, `self.camera.take_photo` | model |
+| Motion | `self.motor.drive`, `stop`, `move_forward`, `move_backward`, `spin_around`, `quick_forward`, `quick_backward`, `wiggle`, `dance`, `forward`, `backward`, `turn_left`, `turn_right`, `self.car.act` | model |
+| Lights (7-LED WS2812) | `self.lamp.get_state/turn_on/turn_off`, `self.rgb_led.set_color/turn_off/restore_default_idle` | model |
+| System / maintenance | `self.get_system_info`, `self.reboot`, `self.upgrade_firmware`, `self.screen.get_info/snapshot/preview_image`, `self.assets.set_download_url` | user-only |
+
+Not available on this board: C3 2.2.x `self.motor.sequence` (vendor release
+notes in
+[../.archive/vendor/c3-2.2-release-notes.md](../.archive/vendor/c3-2.2-release-notes.md)),
+fall detection for `move_forward` / `quick_forward` (no edge/distance sensor),
+`self.screen.set_brightness` (no backlight), and battery tools.
+
+`self.camera.take_photo` returns a JPEG to the main multimodal LLM. The old
+separate-VLM tool is now named `self.camera.ask_vision` and is compiled only
+with `CONFIG_XIAOZHI_ENABLE_VLM_CAMERA_TOOL=y` (default off; it replaces
+`take_photo`, so the count stays 31 tools / 24 visible).
+
+Expected boot line on a camera-enabled build:
 
 ```text
-self.motor.move_forward
-self.motor.move_backward
-self.motor.spin_around
-self.motor.turn_left
-self.motor.turn_right
-self.motor.quick_forward
-self.motor.quick_backward
-self.motor.wiggle
-self.motor.dance
-self.motor.stop
+I (...) MCP: 31 tools registered: 24 visible to the model, 7 user-only
 ```
 
-Additional convenience tools:
-
-```text
-self.motor.drive
-self.motor.forward
-self.motor.backward
-self.car.act
-self.lamp.get_state
-self.lamp.turn_on
-self.lamp.turn_off
-self.rgb_led.set_color
-self.rgb_led.turn_off
-self.rgb_led.restore_default_idle
-```
-
-Not implemented:
-
-- C3 2.2.x `self.motor.sequence` / advanced `self.car.act` action sequences
-  (not present in the S3 2.1.0 dump). Vendor C3 release notes are in
-  [../.archive/vendor/c3-2.2-release-notes.md](../.archive/vendor/c3-2.2-release-notes.md).
-- Fall detection for `move_forward` / `quick_forward` (no edge/distance sensor).
-- The vendor `self.rgb_led.*` names; this board exposes the WS2812 strip as
-  `self.lamp.*` plus the added `self.rgb_led.*` tools.
-
-### Tool parameters
-
-| Tool | Parameters |
-|---|---|
-| `self.motor.drive` | `steer` −100..100; `throttle` −100..100; `duration_ms` 0..15000 (0 = continuous) |
-| `self.motor.stop` | none |
-| `self.motor.move_forward` / `move_backward` | `speed_percent` 0..100 (default 100); `duration_ms` default 5000 |
-| `self.motor.spin_around` | `speed_percent` 0..100; `duration_ms` default 1000 |
-| `self.motor.turn_left` / `turn_right` | `speed_percent` 0..100; `duration_ms` default 600 |
-| `self.motor.quick_forward` | `speed_percent` 60..100; `duration_ms` default 1000 |
-| `self.motor.quick_backward` | `speed_percent` 0..100; `duration_ms` default 1000 |
-| `self.motor.wiggle` | `speed_percent` 0..100; `duration_ms` default 300 |
-| `self.motor.dance` | `speed_percent` 0..100 (forward briefly) |
-| `self.motor.forward` / `backward` | `speed` 0..100; `duration_ms` default 1000 |
-| `self.car.act` | `action` forward/backward/turn_left/turn_right/spin/stop; `speed` 0..100; `duration_ms` default 1000 |
-| `self.lamp.*` | get_state/turn_on/turn_off; 7-LED WS2812 strip |
-| `self.rgb_led.*` | set_color/turn_off/restore_default_idle |
+A build without `CONFIG_ESP_VIDEO_ENABLE_USB_UVC_VIDEO_DEVICE` registers 30
+(23 visible) because `self.camera.take_photo` is absent.
 
 ## Why Wi-Fi and UUID survive a reflash
 
@@ -195,6 +178,72 @@ uvx --from esptool esptool --chip esp32s3 \
   -p /dev/cu.usbmodem5D300345091 -b 230400 \
   write-flash 0x0 backups/esp32s3-16mb-1c29043ece50-2026-11-04.bin
 ```
+
+## Troubleshooting: boot loop or instant panic
+
+Symptoms (seen 2026-11-13, recurring 2026-11-18):
+
+- ROM boot loop: `Checksum failure. Calculated 0x45 stored 0xe1` / `ets_main.c 329`,
+  with `rst:0x10 (RTCWDT_RTC_RST)` or `rst:0x7 (TG0WDT_SYS_RST)`. The bootloader in
+  flash no longer matches its checksum. The calculated value changes per boot
+  (`0x45`, `0xc1`, `0xc9`) because the flipped bit is in the loaded image.
+- After fixing the bootloader, the app may panic at startup: `LoadProhibited`,
+  `EXCVADDR: 0x0000000d`, registers full of `0x5a5a5a5a`/`0xa5a5a5a5`, and a backtrace
+  that resolves to code impossible for that path (e.g. `AudioService::...` inside `nvs_open`).
+
+Cause: single-bit corruption of flash contents (2026-11-13: 128 bytes in the 2.6 MB
+app, 3 bytes in the 16 KB bootloader; 2026-11-18: 143 bytes in the app, 1 in the
+bootloader, all single-bit flips). It is **not** a source regression — the ELF and
+backtrace do not match what ran. Partition table, assets, NVS, and `id` were intact
+both times.
+
+Diagnose by reading back and diffing against the build output, then reflash. The
+readback length must cover the whole image (`build/xiaozhi.bin` is `0x289580`, not
+`0x282000`):
+
+```sh
+ESPTOOL="/Users/wenwu/.espressif/python_env/idf6.1_py3.14_env/bin/python3 -m esptool \
+  --chip esp32s3 -p /dev/cu.usbmodem5D300345091 -b 230400 \
+  --before default-reset --after hard-reset"
+$ESPTOOL read-flash 0x0 0x40a0 /tmp/boot.bin
+$ESPTOOL read-flash 0x20000 "$(stat -f%z build/xiaozhi.bin)" /tmp/app.bin
+cmp /tmp/boot.bin build/bootloader/bootloader.bin
+cmp /tmp/app.bin build/xiaozhi.bin
+```
+
+On a match `cmp` is silent (exit 0). To classify a mismatch as corruption rather
+than a stale `build/`, confirm every difference is a single bit:
+
+```sh
+python3 - <<'PY'
+a=open('/tmp/app.bin','rb').read(); b=open('build/xiaozhi.bin','rb').read()
+x=[(i,a[i]^b[i]) for i in range(len(b)) if a[i]!=b[i]]
+print(len(x), 'diffs; multi-bit:', [i for i,v in x if bin(v).count('1')!=1])
+PY
+```
+
+If every difference is one bit, reflash only the corrupted regions (2026-11-18 wrote
+bootloader + app; assets, partition table, otadata, NVS, and `id` stayed put):
+
+```sh
+$ESPTOOL write-flash --flash-mode dio --flash-size 16MB --flash-freq 80m \
+  0x0 build/bootloader/bootloader.bin \
+  0x20000 build/xiaozhi.bin
+```
+
+`esptool` prints `Hash of data verified` per write, and a fresh readback must diff to
+zero. Then confirm the boot log reaches `Startup wake word hint`.
+
+Notes:
+
+- Stay at `-b 230400`. At `-b 921600` this CH343 link failed mid-read with
+  `Corrupt data, expected 0x1000 bytes but received 0xfbb`; 230400 is repeatable.
+- The flash chip is a **Boya BY25Q128** (`esptool flash-id`: manufacturer `0x68`,
+  device `0x4018`, 16 MB, quad, 3.3 V) — a budget part. Two corruption events four
+  days apart (verified flash 2026-11-14, failure 2026-11-18) point at the flash die or
+  board power, not the firmware. If it returns after a verified reflash, re-check the
+  supply and consider replacing the board or adding a boot-time app checksum.
+- Camera HTTP 500 `Capture failed (is the camera plugged in?)` just means no UVC camera.
 
 ## Do not do
 

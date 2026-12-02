@@ -1,11 +1,13 @@
 #include "application.h"
 #include "assets/lang_config.h"
 #include "button.h"
+#include "camera_http_server.h"
 #include "codecs/no_audio_codec.h"
 #include "config.h"
 #include "display/oled_display.h"
 #include "esp_video.h"
 #include "led/circular_strip.h"
+#include "mcp_http_console.h"
 #include "mcp_server.h"
 #include "system_reset.h"
 #include "wifi_board.h"
@@ -31,8 +33,24 @@ public:
     DeskBot01StatusLed(gpio_num_t gpio, uint16_t max_leds) : strip_(gpio, max_leds) {}
 
     void OnStateChanged() override {
-        if (!override_active_) {
-            strip_.OnStateChanged();
+        if (override_active_) {
+            return;
+        }
+        // This board uses green while listening and blue while speaking, the
+        // reverse of the shared CircularStrip mapping. All other states keep the
+        // shared status effects.
+        switch (Application::GetInstance().GetDeviceState()) {
+            case kDeviceStateListening:
+            case kDeviceStateAudioTesting:
+                strip_.SetAllColor(StripColor{0, kStatusBrightness, 0});
+                break;
+            case kDeviceStateSpeaking:
+            case kDeviceStateNotifying:
+                strip_.SetAllColor(StripColor{0, 0, kStatusBrightness});
+                break;
+            default:
+                strip_.OnStateChanged();
+                break;
         }
     }
 
@@ -43,10 +61,13 @@ public:
 
     void RestoreDefault() {
         override_active_ = false;
-        strip_.OnStateChanged();
+        OnStateChanged();
     }
 
 private:
+    // Matches CircularStrip's default brightness for solid status colors.
+    static constexpr uint8_t kStatusBrightness = 32;
+
     CircularStrip strip_;
     bool override_active_ = false;
 };
@@ -507,6 +528,10 @@ private:
 
     void InitializeCamera() {
 #ifdef CONFIG_ESP_VIDEO_ENABLE_USB_UVC_VIDEO_DEVICE
+#ifdef CONFIG_XIAOZHI_ENABLE_CAMERA_DEBUG_MODE
+        // Temporary: raise the EspVideo log level so VIDIOC_ENUM_FMT dumps the formats.
+        esp_log_level_set("EspVideo", ESP_LOG_DEBUG);
+#endif
         esp_video_init_usb_uvc_config_t usb_uvc_config = {
             .uvc =
                 {
@@ -547,16 +572,25 @@ public:
         InitializeDisplayI2c();
         InitializeSsd1306Display();
         InitializeButtons();
-        // Camera temporarily disabled: USB UVC enumeration blocks boot for up
-        // to 10 seconds when no camera is attached. Re-enable this call once
-        // the camera enumerates reliably.
-        // InitializeCamera();
+        InitializeCamera();
         InitializeTools();
     }
 
     virtual Led* GetLed() override { return &GetStatusLed(); }
 
     virtual Camera* GetCamera() override { return camera_; }
+
+    virtual void StartNetwork() override {
+        WifiBoard::StartNetwork();
+        // Point-and-click console for every MCP tool: http://<robot-ip>:81/.
+        // It also works with the xiaozhi server stopped or disconnected.
+        McpHttpConsole::Start(81);
+        // Pull-based camera snapshot for humans: http://<robot-ip>/photo.jpg.
+        // The frame is served directly and never sent to the vision model.
+        if (camera_ != nullptr) {
+            CameraHttpServer::Start();
+        }
+    }
 
     virtual AudioCodec* GetAudioCodec() override {
         static NoAudioCodecSimplex audio_codec(AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,

@@ -5,7 +5,7 @@ N16R8) that was backed up, reverse-engineered, and reflashed with a custom
 `desk-bot-01` board definition in this repository. It also covers the
 self-hosted `xiaozhi-esp32-server` stack, TTS tuning, and the USB camera work.
 
-**Last verified:** 2026-11-09
+**Last verified:** 2026-12-03
 
 ## Current state
 
@@ -13,10 +13,12 @@ self-hosted `xiaozhi-esp32-server` stack, TTS tuning, and the USB camera work.
 |---|---|
 | Hardware | Identified; full 16 MB flash backup taken |
 | Firmware | `desk-bot-01`, app `2.5.3`, ESP-IDF 6.1 |
-| OTA / WebSocket | Self-hosted server, `192.168.1.6:8002` / `:8000` |
+| Flash health | Boya BY25Q128 (budget part); second single-bit corruption event 2026-11-18, recovered by reflashing bootloader + app — see [robot/firmware.md](robot/firmware.md#troubleshooting-boot-loop-or-instant-panic) |
+| OTA / WebSocket | Self-hosted standalone server, `192.168.1.6:8003` / `:8000` (`:8002` only for the legacy OTA proxy) |
 | TTS | Local macOS `say` via `CustomTTS` (fast); Edge TTS available |
 | `digital-human` runtime | Stopped; **not part of the robot path** |
-| Camera / vision | USB camera blocked on VBUS; vision needs a real VLLM key |
+| Camera / vision | USB UVC camera (external 5 V), hot-pluggable; stream opens on demand and closes right after (idle timeout `0`); `take_photo` returns the image to the main multimodal LLM; legacy `ask_vision` VLM tool is opt-in and off; `http://<robot-ip>/photo.jpg` serves a snapshot |
+| MCP console | `http://<robot-ip>:81/` — browser controls for all 31 tools, no LLM or server needed; firmware built, on-device check pending |
 | Motors / LED | Not yet verified on hardware |
 | Wi-Fi / OLED / audio | Verified in boot logs; OLED visual check pending |
 
@@ -36,22 +38,26 @@ NVS and the vendor `id` partition.
 Start the self-hosted server (separate repo):
 
 ```sh
-cd /Users/wenwu/work/xiaozhi-esp32-server
-my_explorations/server/iac/docker-stack.sh up
-my_explorations/local-say-tts/local-say-tts.sh start
+cd /Users/wenwu/work/apps/deskbot/server
+my_explorations/standalone/standalone.sh up   # container + local say TTS
 ```
 
-See [server/README.md](server/README.md) and [server/tts.md](server/tts.md).
+See [server/README.md](server/README.md) (legacy full-module notes) and
+[server/tts.md](server/tts.md). Current standalone deployment details live in
+`/Users/wenwu/work/apps/deskbot/server/my_explorations/docs/standalone-deployment.md`.
 
 ## Documentation map
 
 | Doc | What it covers |
 |---|---|
 | [robot/hardware.md](robot/hardware.md) | Device ID, USB ports, backup, partitions, verified pin map |
-| [robot/firmware.md](robot/firmware.md) | Build, flash, recovery, MCP tools, takeover checklist |
+| [robot/firmware.md](robot/firmware.md) | Build, flash, recovery, takeover checklist |
+| [robot/mcp-tools.md](robot/mcp-tools.md) | Full MCP tool inventory: names, parameters, defaults, visibility |
 | [server/README.md](server/README.md) | Self-hosted stack, OTA/WS, activation, logs |
 | [server/tts.md](server/tts.md) | TTS options, latency diagnosis, local `say`, barge-in |
 | [camera/README.md](camera/README.md) | USB UVC camera, firmware support, vision pipeline |
+| [camera/take-photo.md](camera/take-photo.md) | `take_photo` prompt chain, HTTP contract, return envelope, errors |
+| [docs/framework-layers.md](docs/framework-layers.md) | Build/runtime/NVS/cloud layers; why Wi-Fi, display, and wake word behave as they do |
 | [vendor/README.md](vendor/README.md) | Vendor BOM/wiring and inventory |
 | [.archive/README.md](.archive/README.md) | Archived deep dives, history, background research |
 | [MAINTENANCE.md](MAINTENANCE.md) | How to keep these docs accurate |
