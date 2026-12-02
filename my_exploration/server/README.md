@@ -1,5 +1,11 @@
 # Self-Hosted Server for the Robot
 
+> **Legacy / historical:** this page describes the old full-module deployment
+> (`manager-api :8002`, MySQL + Redis). The current standalone deployment has no
+> manager-api and serves OTA directly on `:8003`. See
+> `/Users/wenwu/work/apps/deskbot/server/my_explorations/docs/standalone-deployment.md`.
+> The robot firmware now uses `CONFIG_OTA_URL="http://192.168.1.6:8003/xiaozhi/ota/"`.
+
 **Last verified:** 2026-11-09
 **Server repo:** `/Users/wenwu/work/xiaozhi-esp32-server`
 

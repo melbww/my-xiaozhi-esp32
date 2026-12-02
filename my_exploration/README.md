@@ -5,7 +5,7 @@ N16R8) that was backed up, reverse-engineered, and reflashed with a custom
 `desk-bot-01` board definition in this repository. It also covers the
 self-hosted `xiaozhi-esp32-server` stack, TTS tuning, and the USB camera work.
 
-**Last verified:** 2026-11-18
+**Last verified:** 2026-12-03
 
 ## Current state
 
@@ -14,7 +14,7 @@ self-hosted `xiaozhi-esp32-server` stack, TTS tuning, and the USB camera work.
 | Hardware | Identified; full 16 MB flash backup taken |
 | Firmware | `desk-bot-01`, app `2.5.3`, ESP-IDF 6.1 |
 | Flash health | Boya BY25Q128 (budget part); second single-bit corruption event 2026-11-18, recovered by reflashing bootloader + app — see [robot/firmware.md](robot/firmware.md#troubleshooting-boot-loop-or-instant-panic) |
-| OTA / WebSocket | Self-hosted server, `192.168.1.6:8002` / `:8000` |
+| OTA / WebSocket | Self-hosted standalone server, `192.168.1.6:8003` / `:8000` (`:8002` only for the legacy OTA proxy) |
 | TTS | Local macOS `say` via `CustomTTS` (fast); Edge TTS available |
 | `digital-human` runtime | Stopped; **not part of the robot path** |
 | Camera / vision | USB UVC camera (external 5 V), hot-pluggable; stream opens on demand and closes right after (idle timeout `0`); `take_photo` returns the image to the main multimodal LLM; legacy `ask_vision` VLM tool is opt-in and off; `http://<robot-ip>/photo.jpg` serves a snapshot |
@@ -38,12 +38,13 @@ NVS and the vendor `id` partition.
 Start the self-hosted server (separate repo):
 
 ```sh
-cd /Users/wenwu/work/xiaozhi-esp32-server
-my_explorations/server/iac/docker-stack.sh up
-my_explorations/local-say-tts/local-say-tts.sh start
+cd /Users/wenwu/work/apps/deskbot/server
+my_explorations/standalone/standalone.sh up   # container + local say TTS
 ```
 
-See [server/README.md](server/README.md) and [server/tts.md](server/tts.md).
+See [server/README.md](server/README.md) (legacy full-module notes) and
+[server/tts.md](server/tts.md). Current standalone deployment details live in
+`/Users/wenwu/work/apps/deskbot/server/my_explorations/docs/standalone-deployment.md`.
 
 ## Documentation map
 

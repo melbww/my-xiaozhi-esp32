@@ -1,6 +1,6 @@
 # Desk Bot 01 — Firmware Build, Flash, and Recovery
 
-**Last verified:** 2026-11-18
+**Last verified:** 2026-12-03 (OTA URL moved to `:8003`, reflashed and boot-verified)
 **Hardware details:** [hardware.md](hardware.md)
 **Server:** [../server/README.md](../server/README.md)
 
@@ -29,7 +29,7 @@ at `0x0`** (see “Do not do”).
 CONFIG_BOARD_TYPE_DESK_BOT_01=y
 CONFIG_OLED_SSD1306_128X64=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="main/boards/desk-bot-01/partitions.csv"
-CONFIG_OTA_URL="http://192.168.1.6:8002/xiaozhi/ota/"
+CONFIG_OTA_URL="http://192.168.1.6:8003/xiaozhi/ota/"
 CONFIG_ESP_VIDEO_ENABLE_USB_UVC_VIDEO_DEVICE=y
 CONFIG_ESP_VIDEO_ENABLE_DVP_VIDEO_DEVICE=n
 CONFIG_XIAOZHI_CAMERA_UVC_STREAM_IDLE_SEC=0
@@ -86,7 +86,7 @@ Expected current boot path:
 - `NoAudioCodec: Simplex channels created`
 - 31 MCP tools registered (24 visible to the model, 7 user-only; 30/23 without
   the UVC component) — verified on hardware 2026-11-14
-- Wi-Fi from NVS; OTA from `192.168.1.6:8002`
+- Wi-Fi from NVS; OTA from `192.168.1.6:8003` (standalone server; no manager-api)
 - wake word `Hi,ESP`; WebSocket to `192.168.1.6:8000`
 - TTS playback through the local `say` service
 

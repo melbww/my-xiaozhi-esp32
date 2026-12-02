@@ -30,7 +30,7 @@ The board selection chain starts at `main/boards/desk-bot-01/config.json`:
   "CONFIG_BOARD_TYPE_DESK_BOT_01=y",
   "CONFIG_OLED_SSD1306_128X64=y",
   "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=.../partitions.csv",
-  "CONFIG_OTA_URL=\"http://192.168.1.6:8002/xiaozhi/ota/\"",
+  "CONFIG_OTA_URL=\"http://192.168.1.6:8003/xiaozhi/ota/\"",
   ...
 ]
 ```
@@ -129,7 +129,9 @@ WebSocket.
 
 So "which cloud" is not compiled in: the device asks whatever `ota_url` says.
 Point it at `https://api.tenclass.net/xiaozhi/ota/` for the official cloud, or
-at `192.168.1.6:8002` for the self-hosted stack — same binary, same code path.
+at `192.168.1.6:8003` for the standalone self-hosted stack — same binary, same
+code path. (`:8002` only exists as the opt-in compatibility proxy for firmware
+built before the standalone migration.)
 Because NVS `ota_url` overrides `CONFIG_OTA_URL`, a previously provisioned
 device keeps its old server until that value is cleared.
 
